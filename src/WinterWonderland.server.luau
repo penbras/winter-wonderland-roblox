@@ -5,12 +5,50 @@ local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local DataStoreService = game:GetService("DataStoreService")
 local Lighting = game:GetService("Lighting")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 ---------------------------------------------------------------- Easy settings (change these!)
 local CANDY_PER_TOY = 10
 local MAX_TOYS = 5
 local REINDEER_PRICE = 30
 local UPGRADE_PRICES = { 40, 80 } -- house level 1 -> 2, then 2 -> 3
+
+---------------------------------------------------------------- Glitchless (performance, errors, what gets played)
+-- Needs the Glitchless module in ReplicatedStorage and Game Settings > Security > Allow HTTP Requests.
+-- The game still works without the module. Never send player names or user IDs.
+local Glitchless
+local glitchlessModule = ReplicatedStorage:FindFirstChild("Glitchless")
+if glitchlessModule then
+	Glitchless = require(glitchlessModule)
+	Glitchless.init({
+		service = "winter-wonderland",
+		clientToken = "gl_pub_akjC_Bfk0dv9OsEnL7cY_x9X", -- public, can only send data
+	})
+else
+	warn("Glitchless module not found in ReplicatedStorage, so nothing is being measured.")
+end
+
+local function track(player, name, attrs)
+	if Glitchless then
+		Glitchless.track(player, name, attrs)
+	end
+end
+
+local function count(player, name)
+	if Glitchless then
+		Glitchless.count(player, name)
+	end
+end
+
+-- Records a first-time-this-visit step, to see how far players get.
+local reached = setmetatable({}, { __mode = "k" }) -- [player] = { [step] = true }
+local function milestone(player, step)
+	reached[player] = reached[player] or {}
+	if not reached[player][step] then
+		reached[player][step] = true
+		track(player, step)
+	end
+end
 
 ---------------------------------------------------------------- Building helpers
 local village = Instance.new("Folder")
@@ -132,6 +170,16 @@ end)
 
 local state = {} -- [player] = { candy, toys, level, hasReindeer, plot, pet, canSave }
 
+local function describe(player)
+	local data = state[player]
+	if Glitchless and data then
+		Glitchless.setProperties(player, {
+			house = ({ "cottage", "gingerbread", "castle" })[data.level],
+			has_reindeer = data.hasReindeer,
+		})
+	end
+end
+
 local function refresh(player)
 	local data = state[player]
 	local stats = player:FindFirstChild("leaderstats")
@@ -168,10 +216,13 @@ button(bench, "Make a toy", function(player)
 		return
 	end
 	if data.toys >= MAX_TOYS then
+		track(player, "bag_full")
 		say(player, "Your bag is full! Take the toys to Santa.")
 		return
 	end
 	data.toys += 1
+	count(player, "toy_made")
+	milestone(player, "first_toy")
 	refresh(player)
 	say(player, "You made a toy!")
 end)
@@ -187,11 +238,14 @@ button(santa, "Give toys", function(player)
 		return
 	end
 	if data.toys == 0 then
+		track(player, "santa_empty_bag")
 		say(player, "Ho ho ho! Make a toy at the workshop first.")
 		return
 	end
 	local earned = data.toys * CANDY_PER_TOY
 	data.candy += earned
+	track(player, "toys_delivered", { toys = data.toys, candy = earned })
+	milestone(player, "first_delivery")
 	data.toys = 0
 	refresh(player)
 	say(player, "Thank you! You got " .. earned .. " candy canes!")
@@ -243,11 +297,14 @@ button(shop, "Get a reindeer", function(player)
 	if data.hasReindeer then
 		say(player, "Your reindeer already loves you!")
 	elseif data.candy < REINDEER_PRICE then
+		track(player, "not_enough_candy", { item = "reindeer", short = REINDEER_PRICE - data.candy })
 		say(player, "You need " .. (REINDEER_PRICE - data.candy) .. " more candy canes.")
 	else
 		data.candy -= REINDEER_PRICE
 		data.hasReindeer = true
 		givePet(player)
+		track(player, "reindeer_bought", { price = REINDEER_PRICE })
+		describe(player)
 		refresh(player)
 		save(player)
 		say(player, "You got a reindeer!")
@@ -342,6 +399,7 @@ function upgrade(owner)
 	return function(player)
 		local data = state[player]
 		if not data or player ~= owner then
+			track(player, "wrong_house")
 			say(player, "This is a friend's house. Find yours!")
 			return
 		end
@@ -350,11 +408,14 @@ function upgrade(owner)
 			return
 		end
 		if data.candy < price then
+			track(player, "not_enough_candy", { item = "house", short = price - data.candy })
 			say(player, "You need " .. (price - data.candy) .. " more candy canes.")
 			return
 		end
 		data.candy -= price
 		data.level += 1
+		track(player, "house_upgraded", { house = HOUSE_NAMES[data.level], price = price })
+		describe(player)
 		buildHouse(player)
 		refresh(player)
 		save(player)
@@ -380,6 +441,8 @@ local function join(player)
 	if not player.Parent then
 		return -- left while loading
 	end
+	-- True if this player has saved progress from an earlier visit.
+	local returning = saved ~= nil
 	saved = saved or {}
 
 	local data = {
@@ -390,6 +453,10 @@ local function join(player)
 		canSave = ok,
 	}
 	state[player] = data
+	describe(player)
+	if Glitchless and ok then
+		Glitchless.setProperties(player, { returning = returning })
+	end
 	refresh(player)
 
 	for _, plot in plots do
@@ -399,6 +466,9 @@ local function join(player)
 			buildHouse(player)
 			break
 		end
+	end
+	if not data.plot then
+		track(player, "no_house_free")
 	end
 	if data.hasReindeer then
 		givePet(player)
