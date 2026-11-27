@@ -6,12 +6,17 @@ local RunService = game:GetService("RunService")
 local DataStoreService = game:GetService("DataStoreService")
 local Lighting = game:GetService("Lighting")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local MarketplaceService = game:GetService("MarketplaceService")
 
 ---------------------------------------------------------------- Easy settings (change these!)
 local CANDY_PER_TOY = 10
 local MAX_TOYS = 5
 local REINDEER_PRICE = 30
 local UPGRADE_PRICES = { 40, 80 } -- house level 1 -> 2, then 2 -> 3
+-- Golden Reindeer game pass (sold for Robux). Put the Pass ID from Creator Hub here.
+-- While it is 0, the golden stall is not built and nothing is sold.
+local GOLDEN_PASS_ID = 0
+local PASS_RECHECK_SECONDS = 60 -- also removes the perk when a free trial ends
 
 ---------------------------------------------------------------- Glitchless (performance, errors, what gets played)
 -- Needs the Glitchless module in ReplicatedStorage and Game Settings > Security > Allow HTTP Requests.
@@ -168,7 +173,7 @@ pcall(function()
 	store = DataStoreService:GetDataStore("SadieVillage_v1")
 end)
 
-local state = {} -- [player] = { candy, toys, level, hasReindeer, plot, pet, canSave }
+local state = {} -- [player] = { candy, toys, level, hasReindeer, golden, owned, bought, plot, pet, petKind, canSave }
 
 local function describe(player)
 	local data = state[player]
@@ -176,6 +181,7 @@ local function describe(player)
 		Glitchless.setProperties(player, {
 			house = ({ "cottage", "gingerbread", "castle" })[data.level],
 			has_reindeer = data.hasReindeer,
+			has_golden_reindeer = data.golden,
 		})
 	end
 end
@@ -252,10 +258,13 @@ button(santa, "Give toys", function(player)
 end)
 
 ---------------------------------------------------------------- Reindeer pet
-local function makeReindeer()
+local function makeReindeer(golden)
 	local model = Instance.new("Model")
-	model.Name = "Reindeer"
+	model.Name = golden and "GoldenReindeer" or "Reindeer"
 	local brown, dark = rgb(150, 100, 60), rgb(90, 60, 35)
+	if golden then
+		brown, dark = rgb(255, 200, 60), rgb(190, 135, 30)
+	end
 	local function piece(name, size, offset, color)
 		local part = block(model, name, size, offset, color)
 		part.CanCollide = false
@@ -272,19 +281,68 @@ local function makeReindeer()
 			piece("Leg", Vector3.new(0.35, 1.1, 0.35), Vector3.new(x, 0.55, z), dark)
 		end
 	end
+	if golden then
+		local sparkles = Instance.new("Sparkles")
+		sparkles.SparkleColor = rgb(255, 230, 120)
+		sparkles.Parent = model.PrimaryPart
+	end
 	-- Move the model's pivot to the ground between its feet.
 	model.PrimaryPart.PivotOffset = CFrame.new(0, -1.7, 0)
 	return model
 end
 
-local function givePet(player)
+-- Shows the right reindeer: golden (game pass), brown (candy canes) or none.
+local function updatePet(player)
 	local data = state[player]
-	if data.pet then
+	local kind = (data.golden and "golden") or (data.hasReindeer and "brown") or nil
+	if data.petKind == kind then
 		return
 	end
-	data.pet = makeReindeer()
-	data.pet:PivotTo(CFrame.new(0, 0, 6))
-	data.pet.Parent = village
+	if data.pet then
+		data.pet:Destroy()
+		data.pet = nil
+	end
+	data.petKind = kind
+	if kind then
+		data.pet = makeReindeer(kind == "golden")
+		data.pet:PivotTo(CFrame.new(0, 0, 6))
+		data.pet.Parent = village
+	end
+end
+
+local function setGolden(player, golden)
+	local data = state[player]
+	if data and data.golden ~= golden then
+		data.golden = golden
+		updatePet(player)
+		describe(player)
+	end
+end
+
+-- Asks Roblox about the pass. Returns nil if the check failed.
+-- info.Active: can use it now (bought or free trial). info.Owned: actually bought.
+local function passInfo(player)
+	local ok, info = pcall(function()
+		return MarketplaceService:GetPassOwnershipAsync(player, GOLDEN_PASS_ID)
+	end)
+	if not ok then
+		warn("Could not check the Golden Reindeer pass: " .. tostring(info))
+		return nil
+	end
+	return info
+end
+
+local function checkPass(player)
+	if GOLDEN_PASS_ID == 0 then
+		return
+	end
+	local info = passInfo(player)
+	local data = state[player]
+	if info and data then
+		data.owned = info.Owned == true
+		-- "bought" covers a purchase this visit that Roblox has not caught up with yet.
+		setGolden(player, data.bought == true or info.Active == true)
+	end
 end
 
 local shop = block(village, "PetShop", Vector3.new(8, 3, 4), Vector3.new(0, 1.5, -35), rgb(50, 130, 80), Enum.Material.Wood)
@@ -296,13 +354,16 @@ button(shop, "Get a reindeer", function(player)
 	end
 	if data.hasReindeer then
 		say(player, "Your reindeer already loves you!")
+	elseif data.golden then
+		-- Don't charge candy canes for a reindeer that would stay hidden.
+		say(player, "Your golden reindeer is already with you!")
 	elseif data.candy < REINDEER_PRICE then
 		track(player, "not_enough_candy", { item = "reindeer", short = REINDEER_PRICE - data.candy })
 		say(player, "You need " .. (REINDEER_PRICE - data.candy) .. " more candy canes.")
 	else
 		data.candy -= REINDEER_PRICE
 		data.hasReindeer = true
-		givePet(player)
+		updatePet(player)
 		track(player, "reindeer_bought", { price = REINDEER_PRICE })
 		describe(player)
 		refresh(player)
@@ -310,6 +371,82 @@ button(shop, "Get a reindeer", function(player)
 		say(player, "You got a reindeer!")
 	end
 end)
+
+---------------------------------------------------------------- Golden Reindeer game pass
+if GOLDEN_PASS_ID ~= 0 then
+	local stall = block(village, "GoldenStall", Vector3.new(8, 3, 4), Vector3.new(14, 1.5, -35), rgb(255, 200, 60), Enum.Material.Wood)
+	local label = sign(stall, "Golden Reindeer (Robux)")
+	local price -- in Robux, as Roblox reports it
+
+	local function loadPrice()
+		local ok, product = pcall(function()
+			return MarketplaceService:GetProductInfo(GOLDEN_PASS_ID, Enum.InfoType.GamePass)
+		end)
+		if ok then
+			price = product.PriceInRobux
+			if price then
+				label.Text = "Golden Reindeer: " .. price .. " Robux"
+			end
+		end
+	end
+	task.spawn(loadPrice)
+
+	button(stall, "Get the Golden Reindeer", function(player)
+		local data = state[player]
+		if not data then
+			return
+		end
+		if data.owned or data.bought then
+			say(player, "Your golden reindeer already loves you!")
+			return
+		end
+		track(player, "golden_stall_used")
+		MarketplaceService:PromptGamePassPurchase(player, GOLDEN_PASS_ID)
+	end)
+
+	MarketplaceService.PromptGamePassPurchaseFinished:Connect(function(player, passId, wasPurchased)
+		if passId ~= GOLDEN_PASS_ID or not wasPurchased then
+			return
+		end
+		-- This event alone is not proof: it also fires for free trials, so ask Roblox.
+		local info
+		for _ = 1, 3 do
+			info = passInfo(player)
+			if info and (info.Owned or info.Active) then
+				break
+			end
+			task.wait(2)
+		end
+		local data = state[player]
+		if not (info and data and (info.Owned or info.Active)) then
+			return
+		end
+		if info.Owned and not data.bought then
+			data.bought = true
+			if not price then
+				loadPrice()
+			end
+			-- Only a real purchase counts as revenue. Studio test purchases are marked sandbox.
+			track(player, "purchase", {
+				item = "golden_reindeer",
+				amount = price,
+				currency = "ROBUX",
+				sandbox = RunService:IsStudio() or nil,
+			})
+		end
+		setGolden(player, true)
+		say(player, "You got the Golden Reindeer!")
+	end)
+
+	task.spawn(function()
+		while true do
+			task.wait(PASS_RECHECK_SECONDS)
+			for player in state do
+				task.spawn(checkPass, player)
+			end
+		end
+	end)
+end
 
 RunService.Heartbeat:Connect(function(dt)
 	for player, data in state do
@@ -450,6 +587,7 @@ local function join(player)
 		toys = 0,
 		level = math.clamp(saved.level or 1, 1, 3),
 		hasReindeer = saved.hasReindeer == true,
+		golden = false, -- never saved: checked with Roblox each visit
 		canSave = ok,
 	}
 	state[player] = data
@@ -470,9 +608,8 @@ local function join(player)
 	if not data.plot then
 		track(player, "no_house_free")
 	end
-	if data.hasReindeer then
-		givePet(player)
-	end
+	updatePet(player)
+	task.spawn(checkPass, player)
 	say(player, data.plot and "Welcome! Make toys for Santa." or "All houses are full, but you can still make toys!")
 end
 
