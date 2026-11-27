@@ -15,7 +15,7 @@ local REINDEER_PRICE = 30
 local UPGRADE_PRICES = { 40, 80 } -- house level 1 -> 2, then 2 -> 3
 -- Golden Reindeer game pass (sold for Robux). Put the Pass ID from Creator Hub here.
 -- While it is 0, the golden stall is not built and nothing is sold.
-local GOLDEN_PASS_ID = 0
+local GOLDEN_PASS_ID = 2098627443
 local PASS_RECHECK_SECONDS = 60 -- also removes the perk when a free trial ends
 
 ---------------------------------------------------------------- Glitchless (performance, errors, what gets played)
@@ -374,7 +374,7 @@ end)
 
 ---------------------------------------------------------------- Golden Reindeer game pass
 if GOLDEN_PASS_ID ~= 0 then
-	local stall = block(village, "GoldenStall", Vector3.new(8, 3, 4), Vector3.new(14, 1.5, -35), rgb(255, 200, 60), Enum.Material.Wood)
+	local stall = block(village, "GoldenStall", Vector3.new(8, 3, 4), Vector3.new(18, 1.5, -2), rgb(255, 200, 60), Enum.Material.Wood)
 	local label = sign(stall, "Golden Reindeer (Robux)")
 	local price -- in Robux, as Roblox reports it
 
