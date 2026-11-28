@@ -7,6 +7,15 @@ Winter Wonderland - Roblox Christmas village game: help the elves make toys for 
 3. Delete the text in the new script, then paste in all of `src/ServerScriptService/WinterWonderland.server.luau`.
 4. Press **Play**.
 
+### Or sync with Rojo
+If Rojo is set up on your computer, you can skip the pasting:
+1. Open a terminal in this folder and run `rojo serve`.
+2. Open your place in Studio, open the Rojo plugin and click **Connect**.
+   The scripts in `src/ServerScriptService` now appear in ServerScriptService and update when the files change.
+
+Rojo adds and updates scripts but does not delete anything already in ServerScriptService.
+If an older copy of the village script is there, delete it yourself so the village isn't built twice.
+
 ## How to play
 1. Make toys at the red Elf Toy Workshop (up to 5 at a time).
 2. Give them to Santa for candy canes.

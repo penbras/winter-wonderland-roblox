@@ -1,0 +1,10 @@
+{
+  "name": "WinterWonderland",
+  "tree": {
+    "$className": "DataModel",
+    "ServerScriptService": {
+      "$path": "src/ServerScriptService",
+      "$ignoreUnknownInstances": true
+    }
+  }
+}
