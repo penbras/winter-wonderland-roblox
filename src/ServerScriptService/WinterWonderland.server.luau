@@ -17,6 +17,7 @@ local UPGRADE_PRICES = { 40, 80 } -- house level 1 -> 2, then 2 -> 3
 -- While it is 0, the golden stall is not built and nothing is sold.
 local GOLDEN_PASS_ID = 2098627443
 local PASS_RECHECK_SECONDS = 60 -- also removes the perk when a free trial ends
+local ELF_NAMES = { "Jingle", "Tinsel", "Sprinkles" } -- one more elf moves in with each house level
 
 ---------------------------------------------------------------- Glitchless (performance, errors, what gets played)
 -- Needs the Glitchless module in ReplicatedStorage and Game Settings > Security > Allow HTTP Requests.
@@ -195,22 +196,110 @@ local function refresh(player)
 	end
 end
 
-local function save(player)
-	local data = state[player]
+-- Saving rules: every save and load is retried, and only one server at a time
+-- may save a player's progress ("lock"), so hopping servers can't lose or copy it.
+local SAVE_VERSION = 1
+local AUTOSAVE_SECONDS = 60
+local LOCK_STALE_SECONDS = 150 -- a lock this old belongs to a server that crashed
+
+local savesRunning = 0 -- so a shutting-down server waits for every save to finish
+
+local function keyFor(player)
+	return "player_" .. player.UserId
+end
+
+-- Calls fn up to `tries` times, waiting longer after each failure.
+local function withRetry(tries, fn)
+	local delaySeconds = 1
+	for attempt = 1, tries do
+		local ok, result = pcall(fn)
+		if ok then
+			return true, result
+		end
+		warn("Saving/loading try " .. attempt .. " of " .. tries .. " failed: " .. tostring(result))
+		if attempt < tries then
+			task.wait(delaySeconds)
+			delaySeconds = math.min(delaySeconds * 2, 8)
+		end
+	end
+	return false, nil
+end
+
+-- Loads saved progress and marks it as being used by this server.
+-- Returns "ok", "busy" (another server is still saving it) or "failed", plus the saved table.
+local function loadData(player)
+	if not store then
+		return "failed", nil
+	end
+	local saved, busy
+	for attempt = 1, 5 do
+		local ok = withRetry(3, function()
+			return store:UpdateAsync(keyFor(player), function(old)
+				saved = old
+				local lock = old and old.lock
+				if lock and lock.server ~= game.JobId and os.time() - (lock.time or 0) < LOCK_STALE_SECONDS then
+					busy = true
+					return nil -- don't change anything
+				end
+				busy = false
+				local claimed = table.clone(old or {})
+				claimed.version = SAVE_VERSION
+				claimed.lock = { server = game.JobId, time = os.time() }
+				return claimed
+			end)
+		end)
+		if not ok then
+			return "failed", nil
+		end
+		if not busy then
+			return "ok", saved
+		end
+		if attempt < 5 then
+			task.wait(3) -- the last server is probably still saving
+			if not player.Parent then
+				return "failed", nil
+			end
+		end
+	end
+	return "busy", saved
+end
+
+-- Saves the player's progress. release = true lets another server load it next.
+local function saveData(player, data, release)
 	-- Never save if loading failed, so old progress is not erased.
-	if not (data and data.canSave) then
+	if not (store and data and data.canSave) or data.released then
 		return
 	end
-	local ok, err = pcall(function()
-		store:SetAsync("player_" .. player.UserId, {
-			candy = data.candy,
-			level = data.level,
-			hasReindeer = data.hasReindeer,
-		})
-	end)
-	if not ok then
-		warn("Could not save: " .. tostring(err))
+	if release then
+		data.released = true
 	end
+	savesRunning += 1
+	local ok = withRetry(3, function()
+		return store:UpdateAsync(keyFor(player), function(old)
+			local lock = old and old.lock
+			if lock and lock.server ~= game.JobId then
+				return nil -- another server has newer progress; don't overwrite it
+			end
+			if data.released and not release then
+				return nil -- a final save already ran
+			end
+			return {
+				version = SAVE_VERSION,
+				candy = data.candy,
+				level = data.level,
+				hasReindeer = data.hasReindeer,
+				lock = (not release) and { server = game.JobId, time = os.time() } or nil,
+			}
+		end)
+	end)
+	savesRunning -= 1
+	if not ok then
+		warn("Could not save progress for player " .. player.UserId)
+	end
+end
+
+local function save(player)
+	task.spawn(saveData, player, state[player], false)
 end
 
 ---------------------------------------------------------------- Workshop and Santa
@@ -479,6 +568,44 @@ local WALL_COLORS = { rgb(160, 110, 70), rgb(190, 120, 60), rgb(240, 150, 180) }
 
 local upgrade -- defined below
 
+local ELF_COATS = { rgb(40, 150, 70), rgb(120, 190, 240), rgb(240, 190, 60) }
+local ELF_HELLOS = {
+	"Thank you for our cozy house!",
+	"I love living here!",
+	"Let's make more toys for Santa!",
+	"Brrr, it's snowy! Good thing we have a house.",
+}
+
+-- A little elf who lives in a house. `feet` is where the elf stands.
+local function makeElf(parent, name, coat, feet)
+	local elf = Instance.new("Model")
+	elf.Name = name
+	elf.Parent = parent
+	local skin = rgb(240, 200, 170)
+	local function piece(partName, size, offset, color)
+		local part = block(elf, partName, size, feet + offset, color)
+		part.CanCollide = false
+		return part
+	end
+	for _, x in { -0.25, 0.25 } do
+		piece("Leg", Vector3.new(0.4, 1, 0.4), Vector3.new(x, 0.5, 0), rgb(30, 90, 45))
+		piece("Ear", Vector3.new(0.2, 0.5, 0.2), Vector3.new(x * 2.4, 2.8, 0), skin)
+	end
+	piece("Body", Vector3.new(1.2, 1.2, 0.8), Vector3.new(0, 1.6, 0), coat)
+	piece("Belt", Vector3.new(1.25, 0.25, 0.85), Vector3.new(0, 1.3, 0), rgb(40, 30, 20))
+	local head = piece("Head", Vector3.new(1, 1, 1), Vector3.new(0, 2.7, 0), skin)
+	piece("Hat", Vector3.new(1.1, 0.6, 1.1), Vector3.new(0, 3.5, 0), coat)
+	piece("Pompom", Vector3.new(0.5, 0.5, 0.5), Vector3.new(0, 4.05, 0), rgb(255, 255, 255))
+	elf.PrimaryPart = head
+
+	local prompt = button(head, "Say hi", function(player)
+		say(player, name .. ": " .. ELF_HELLOS[math.random(#ELF_HELLOS)])
+	end)
+	prompt.ObjectText = name
+	prompt.MaxActivationDistance = 8
+	return elf
+end
+
 local function buildHouse(player)
 	local data = state[player]
 	local plot = data.plot
@@ -509,7 +636,12 @@ local function buildHouse(player)
 	block(house, "FrontLeft", Vector3.new(side, height, 1), at(-3 - side / 2, height / 2, -half), color)
 	block(house, "FrontRight", Vector3.new(side, height, 1), at(3 + side / 2, height / 2, -half), color)
 	block(house, "Roof", Vector3.new(width + 3, 1.5, width + 3), at(0, height + 0.75, 0), rgb(250, 250, 255), Enum.Material.Snow)
-	block(house, "ElfBed", Vector3.new(3, 1.2, 5), at(-half + 2.5, 1.1, half - 3.5), rgb(60, 140, 90), Enum.Material.Fabric)
+	-- One elf lives here for each house level, each with a bed.
+	for i = 1, level do
+		local x = -half + 2.5 + (i - 1) * 4
+		block(house, "ElfBed", Vector3.new(3, 1.2, 5), at(x, 1.1, half - 3.5), ELF_COATS[i], Enum.Material.Fabric)
+		makeElf(house, ELF_NAMES[i] or "Elf", ELF_COATS[i], at(x, 0.5, half - 8))
+	end
 
 	if level >= 2 then
 		block(house, "Chimney", Vector3.new(2.5, 4, 2.5), at(half - 3, height + 3.5, half - 3), rgb(150, 60, 50), Enum.Material.Brick)
@@ -556,7 +688,7 @@ function upgrade(owner)
 		buildHouse(player)
 		refresh(player)
 		save(player)
-		say(player, "Wow! Your house got bigger!")
+		say(player, "Wow! Your house got bigger, and " .. (ELF_NAMES[data.level] or "a new elf") .. " moved in!")
 	end
 end
 
@@ -571,12 +703,20 @@ local function join(player)
 	end
 	stats.Parent = player
 
-	local saved
-	local ok = store ~= nil and pcall(function()
-		saved = store:GetAsync("player_" .. player.UserId)
-	end)
+	local status, saved = loadData(player)
+	local ok = status == "ok"
 	if not player.Parent then
-		return -- left while loading
+		-- Left while loading: hand the progress back without changing it.
+		if ok then
+			saved = saved or {}
+			saveData(player, {
+				candy = saved.candy or 0,
+				level = saved.level or 1,
+				hasReindeer = saved.hasReindeer == true,
+				canSave = true,
+			}, true)
+		end
+		return
 	end
 	-- True if this player has saved progress from an earlier visit.
 	local returning = saved ~= nil
@@ -610,7 +750,13 @@ local function join(player)
 	end
 	updatePet(player)
 	task.spawn(checkPass, player)
-	say(player, data.plot and "Welcome! Make toys for Santa." or "All houses are full, but you can still make toys!")
+	local welcome = data.plot and "Welcome! Make toys for Santa." or "All houses are full, but you can still make toys!"
+	if status == "busy" then
+		welcome = "Your candy canes are still on their way. Rejoin in a minute or two so today's progress saves!"
+	elseif status == "failed" and store then
+		welcome = "Saving is asleep right now, so today's progress won't be saved. Try again later!"
+	end
+	say(player, welcome)
 end
 
 local function leave(player)
@@ -618,7 +764,7 @@ local function leave(player)
 	if not data then
 		return
 	end
-	save(player)
+	task.spawn(saveData, player, data, true)
 	if data.pet then
 		data.pet:Destroy()
 	end
@@ -638,8 +784,23 @@ for _, player in Players:GetPlayers() do
 	task.spawn(join, player)
 end
 
+task.spawn(function()
+	while true do
+		task.wait(AUTOSAVE_SECONDS)
+		for player, data in state do
+			task.spawn(saveData, player, data, false)
+		end
+	end
+end)
+
+-- When the server shuts down, save everyone at once and wait (up to 25 seconds),
+-- including saves already started by players leaving.
 game:BindToClose(function()
-	for player in state do
-		save(player)
+	for player, data in state do
+		task.spawn(saveData, player, data, true)
+	end
+	local started = os.clock()
+	while savesRunning > 0 and os.clock() - started < 25 do
+		task.wait(0.2)
 	end
 end)
